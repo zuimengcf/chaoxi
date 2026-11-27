@@ -14,6 +14,10 @@ captures/
 *.zip
 output-metadata.json
 
+# 密钥与本地配置（正式签名文件绝不入库，走 GitHub Secrets）
+keystore/
+keystore.properties
+
 # 系统
 .DS_Store
 Thumbs.db
