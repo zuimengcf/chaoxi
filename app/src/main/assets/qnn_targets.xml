@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  潮汐 · QNN 目标配置（灵活加载）
+
+  本文件定义 App 支持的高通 NPU 目标条目：
+  1) <runtimes>：每个 HTP 版本的 QNN Runtime（4 个 .so 文件名 + SHA-256）。
+  2) <profiles>：模型 profile，内含 <variant>（按 SoC 的 Context Binary）。
+
+  App 启动时用 XmlPullParser 读取本文件，替代原先写死的 SM8550/HTP v73。
+  设备侧通过 Build.SOC_MODEL（API 31+）匹配 <variant socModel>，自动选择条目。
+  支持目标从 Snapdragon 8 Gen 1 (SM8450, socModel=36) 起。
+-->
+<qnn-benchmark>
+  <runtimes>
+    <runtime htpArch="69">
+      <lib name="libQnnHtp.so" sha256="10cefeda0429dd2ebe022d1b7e026ca6b04c2e7245c14d292b1ac93bc2a49a4b" />
+      <lib name="libQnnSystem.so" sha256="dfad964db348edb8c2f1b5c663029e8a4b3220fe547742de7429a9c172f8c3fd" />
+      <lib name="libQnnHtpV69Stub.so" sha256="92423d6771148752c33826639742b054b35a1796d78c100be5595dcf777acd77" />
+      <lib name="libQnnHtpV69Skel.so" sha256="69833dae685415d432a4b72c7538660e69e573bf21399e97b3202e22b956c38b" />
+    </runtime>
+    <runtime htpArch="73">
+      <lib name="libQnnHtp.so" sha256="10cefeda0429dd2ebe022d1b7e026ca6b04c2e7245c14d292b1ac93bc2a49a4b" />
+      <lib name="libQnnSystem.so" sha256="dfad964db348edb8c2f1b5c663029e8a4b3220fe547742de7429a9c172f8c3fd" />
+      <lib name="libQnnHtpV73Stub.so" sha256="0a670eb1aa05a60b2a0449c5af873723b7879337712f9d253691f8ecfa021134" />
+      <lib name="libQnnHtpV73Skel.so" sha256="3c35288c0179311ae943ef9b65c1f166d973937450077925dc789afb43e8a41f" />
+    </runtime>
+    <runtime htpArch="75">
+      <lib name="libQnnHtp.so" sha256="10cefeda0429dd2ebe022d1b7e026ca6b04c2e7245c14d292b1ac93bc2a49a4b" />
+      <lib name="libQnnSystem.so" sha256="dfad964db348edb8c2f1b5c663029e8a4b3220fe547742de7429a9c172f8c3fd" />
+      <lib name="libQnnHtpV75Stub.so" sha256="ed5584de3c74901a74aca989aeab4081a67e22f9fb6cfcc34a56e8efb4441a5e" />
+      <lib name="libQnnHtpV75Skel.so" sha256="f6f6d9c0130ad13a47ea6693143baa62569bbaa35e0f7b5c5365782046d76d70" />
+    </runtime>
+    <runtime htpArch="79">
+      <lib name="libQnnHtp.so" sha256="10cefeda0429dd2ebe022d1b7e026ca6b04c2e7245c14d292b1ac93bc2a49a4b" />
+      <lib name="libQnnSystem.so" sha256="dfad964db348edb8c2f1b5c663029e8a4b3220fe547742de7429a9c172f8c3fd" />
+      <lib name="libQnnHtpV79Stub.so" sha256="f0190e56f2069ad27f88b7b4d22482942da1258da9f7a54a568cdb4d4e387ae3" />
+      <lib name="libQnnHtpV79Skel.so" sha256="3c65767ae10b2638be5e6893f284fd410ae76b0fa53ec617817c2ee3b91261ab" />
+    </runtime>
+    <runtime htpArch="81">
+      <lib name="libQnnHtp.so" sha256="10cefeda0429dd2ebe022d1b7e026ca6b04c2e7245c14d292b1ac93bc2a49a4b" />
+      <lib name="libQnnSystem.so" sha256="dfad964db348edb8c2f1b5c663029e8a4b3220fe547742de7429a9c172f8c3fd" />
+      <lib name="libQnnHtpV81Stub.so" sha256="510c62597b69f10118dff4311cc9f7e36d5069a616ef7bee6d60866544043f3b" />
+      <lib name="libQnnHtpV81Skel.so" sha256="6779807367876702654a0101933f8a39c05610c37e7ddead2c4928d27de989d6" />
+    </runtime>
+  </runtimes>
+
+  <profiles>
+    <!-- UVR MDX-Net 3 (9662)：6 个 SoC 变体，从 Snapdragon 8 Gen 1 (SM8450) 起 -->
+    <profile id="uvr-mdxnet-3-9662"
+             displayName="UVR MDX-Net 3 (9662)"
+             graphName="UVR_MDXNET_3_9662"
+             primaryStem="Vocals"
+             nFft="6144" hopLength="1024" dimF="2048" dimT="256" compensate="1.035"
+             visible="true">
+      <variant socModel="36" htpArch="69" socName="Snapdragon 8 Gen 1" socLabel="SM8450"
+               contextBinary="UVR_MDXNET_3_9662_sm8450_htp.bin.SM8450.bin"
+               contextSha256="4912c1378559c0a7dc251a7e9c3cb41a66edc6f55bf540c4a5351edb7550a67c" />
+      <variant socModel="42" htpArch="69" socName="Snapdragon 8+ Gen 1" socLabel="SM8475"
+               contextBinary="UVR_MDXNET_3_9662_sm8475_htp.bin.SM8475.bin"
+               contextSha256="f40114c846f71c9ede1eac04616a1a8055516ce63e75284cdd6504eddd51b710" />
+      <variant socModel="43" htpArch="73" socName="Snapdragon 8 Gen 2" socLabel="SM8550"
+               contextBinary="UVR_MDXNET_3_9662_sm8550_htp.bin.SM8550.bin"
+               contextSha256="3f5c4dde6684e5da69fbfe79d6fd8b71833fadf86368e877e3760c0985f73c92" />
+      <variant socModel="57" htpArch="75" socName="Snapdragon 8 Gen 3" socLabel="SM8650"
+               contextBinary="UVR_MDXNET_3_9662_sm8650_htp.bin.SM8650.bin"
+               contextSha256="de42225ff6e31882d47df8097197ed2826f9053dff7d9caa1fb9d22fd5288193" />
+      <variant socModel="69" htpArch="79" socName="Snapdragon 8 Elite" socLabel="SM8750"
+               contextBinary="UVR_MDXNET_3_9662_sm8750_htp.bin.SM8750.bin"
+               contextSha256="352c50f336633a19e28c2c3bcf7cd0e15f73202738535c7109bbd4f289390c57" />
+      <variant socModel="87" htpArch="81" socName="Snapdragon 8 Elite Gen 2" socLabel="SM8850"
+               contextBinary="UVR_MDXNET_3_9662_sm8850_htp.bin.SM8850.bin"
+               contextSha256="0f09e56dcef0dd226bb66257742bae620916d25372fd62d80a5d1a5fcd5a39ee" />
+    </profile>
+
+    <!-- Kim Vocal 2：暂隐藏（visible=false），保留 SM8550 变体供日后启用 -->
+    <profile id="kim-vocal-2"
+             displayName="Kim Vocal 2"
+             graphName="Kim_Vocal_2"
+             primaryStem="Vocals"
+             nFft="7680" hopLength="1024" dimF="3072" dimT="256" compensate="1.009"
+             visible="false">
+      <variant socModel="43" htpArch="73" socName="Snapdragon 8 Gen 2" socLabel="SM8550"
+               contextBinary="Kim_Vocal_2_sm8550_htp.bin.SM8550.bin"
+               contextSha256="8390d560845b503935ca39cf44d4f46cd2684f3f4102eb70197cb241e0f2f211" />
+    </profile>
+  </profiles>
+</qnn-benchmark>

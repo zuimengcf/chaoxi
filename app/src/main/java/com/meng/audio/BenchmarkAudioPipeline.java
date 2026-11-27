@@ -1,0 +1,458 @@
+package com.meng.audio;
+
+import android.content.Context;
+import android.net.Uri;
+import android.os.Environment;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+/** Single-pass QNN inference whose finalized overlap-add PCM blocks go straight to the output encoder. */
+final class BenchmarkAudioPipeline {
+    private interface TargetChunkSink {
+        void write(float[] interleavedStereo, int frames) throws Exception;
+    }
+
+    static final class Result {
+        final File targetStem;
+        final File original;
+        final List<File> files;
+        final List<String> labels;
+        final long frames;
+        final String executionSummary;
+
+        Result(File targetStem, File original, long frames, String executionSummary) {
+            if (targetStem == null || original == null) throw new IllegalArgumentException("Result files are required");
+            this.targetStem = targetStem;
+            this.original = original;
+            this.files = Collections.unmodifiableList(Arrays.asList(targetStem, original));
+            this.labels = Collections.unmodifiableList(Arrays.asList("目标分轨", "原音"));
+            this.frames = frames;
+            this.executionSummary = executionSummary == null ? "UNVERIFIED | 后端判定为空" : executionSummary;
+        }
+    }
+
+    static Result separate(Context context, Uri uri, String inputName, MdxModelProfile profile,
+                           File model, AudioOutputFormat outputFormat,
+                           int mp3BitrateKbps, BenchmarkMetrics metrics,
+                           AudioTaskControl progress, StreamingPcmPreview preview) throws Exception {
+        long endToEndStart = System.nanoTime();
+        if (profile.demucs) throw new IllegalArgumentException("HTDemucs uses its dedicated time-domain pipeline");
+        if (model == null || !model.isFile()) {
+            throw new IOException("请先导入所选模型及 " + profile.targetSummary() + " Runtime");
+        }
+        MdxModelConfig config = new MdxModelConfig(profile);
+        File work = new File(context.getCacheDir(), "audio-separation-work");
+        deleteTree(work);
+        File targetStem = null;
+        File original = null;
+        try {
+            if (!work.mkdirs()) throw new IOException("无法创建临时音频目录");
+            File importedDir = new File(work, "input");
+            if (!importedDir.mkdirs()) throw new IOException("无法创建导入目录");
+            long audioPrepareStart = System.nanoTime();
+            progress.onProgress("读取音频", 1);
+            AudioImporter.ImportedAudio imported = AudioImporter.importUri(context, uri, inputName, importedDir, progress);
+            SincResampler.PreparedAudio prepared = SincResampler.prepare(imported.rawStereoFloat, imported.sampleRate,
+                    new File(work, "input-44100-stereo.f32"), MdxModelConfig.SAMPLE_RATE, progress);
+            File audio44k = prepared.file;
+            long frames = prepared.frames;
+            if (!audio44k.equals(imported.rawStereoFloat)) imported.rawStereoFloat.delete();
+            progress.checkCancelled();
+            if (frames < config.CHUNK_SIZE / 8L) throw new IOException("音频过短，至少需要约 0.75 秒");
+            metrics.audioPrepareNanos = System.nanoTime() - audioPrepareStart;
+
+            File externalMusic = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC);
+            File outDir = new File(externalMusic != null ? externalMusic : context.getFilesDir(), "AudioRuntimeBenchmark");
+            if (!outDir.exists() && !outDir.mkdirs()) throw new IOException("无法创建输出目录");
+            int chunkCount = expectedChunkCount(frames, config);
+            long sourceBytes = imported.sourceCopy != null && imported.sourceCopy.isFile()
+                    ? imported.sourceCopy.length() : 0L;
+            checkOutputSpace(outDir, frames, 1, outputFormat, mp3BitrateKbps, sourceBytes);
+
+            double inputPeak = peak(audio44k, frames, progress);
+            float inputScale = inputPeak > MdxModelConfig.OUTPUT_MAX_PEAK
+                    ? (float) (MdxModelConfig.OUTPUT_MAX_PEAK / inputPeak) : 1f;
+            if (!Double.isFinite(inputPeak)) throw new IOException("输入音频峰值无效");
+            progress.onDiagnostic("单遍实时推理：不创建持久 PCM/频谱缓存；QNN 完成一个分块后立即做 overlap-add 并流式写入目标文件；输入峰值=" + inputPeak);
+
+            targetStem = uniqueFile(outDir,
+                    imported.baseName + "_qnn-htp_Target." + outputFormat.extension);
+            original = uniqueFile(outDir, imported.baseName + "_Original" + originalExtension(inputName));
+            String executionSummary;
+            long inferenceElapsed = 0L;
+            BenchmarkEngine runtime = new DirectQnnEngine();
+            try {
+                if (runtime instanceof DirectQnnEngine) {
+                    ((DirectQnnEngine) runtime).configureTarget(profile);
+                }
+                QnnRuntimePackage.validateInstalled(context, profile);
+                PrecompiledQnnPackage.Imported checkedModel = PrecompiledQnnPackage.findInstalled(context, profile);
+                if (checkedModel == null || !checkedModel.binary.isFile() ||
+                        !checkedModel.binarySha256.equals(profile.contextBinarySha256()) ||
+                        !checkedModel.binary.getCanonicalFile().equals(model.getCanonicalFile())) {
+                    throw new IOException("所选 " + profile.targetSummary() + " Context Binary 未通过 profile 校验");
+                }
+                long modelLoadStart = System.nanoTime();
+                String runtimeVersion = runtime.loadModel(context, checkedModel.binary.getAbsolutePath(),
+                        Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors())),
+                        profile.graphName, profile.dimF, profile.dimT);
+                metrics.modelLoadNanos = System.nanoTime() - modelLoadStart;
+                metrics.engineInfo = runtime.diagnostic();
+                progress.onDiagnostic("引擎加载诊断：" + runtime.diagnostic());
+                progress.onProgress(runtime.label() + " " + runtimeVersion + " 已加载", 8);
+
+                long inferenceStart = System.nanoTime();
+                long[] limitedSamples = {0L};
+                try (AudioOutputWriter targetWriter = AudioOutputWriter.create(
+                        targetStem, MdxModelConfig.SAMPLE_RATE, outputFormat, mp3BitrateKbps)) {
+                    inferAndWriteTarget(audio44k, frames, inputScale, config, profile,
+                            runtime, targetWriter, preview, metrics, progress, chunkCount, limitedSamples);
+                }
+                inferenceElapsed = System.nanoTime() - inferenceStart;
+                executionSummary = runtime.executionSummary();
+                if (!executionSummary.startsWith("QNN_HTP_DIRECT_OK |")) {
+                    throw new IOException("QNN HTP 未返回 graphExecute 成功标记，拒绝报告为分离成功");
+                }
+                if (limitedSamples[0] > 0) {
+                    progress.onDiagnostic("实时输出峰值保护：" + limitedSamples[0] + " 个样本被限制在 ±" +
+                            MdxModelConfig.OUTPUT_MAX_PEAK + "；未做整曲缓存或二次推理");
+                }
+            } finally {
+                runtime.close();
+            }
+
+            long outputStart = System.nanoTime();
+            copyOriginal(imported.sourceCopy, original, progress);
+            metrics.outputNanos += System.nanoTime() - outputStart;
+            metrics.frames = frames;
+            metrics.outputPath = targetStem.getAbsolutePath();
+            metrics.endToEndNanos = System.nanoTime() - endToEndStart;
+            progress.onDiagnostic(metrics.summary(runtime.label()) + "; QNN inference wall time=" + inferenceElapsed / 1_000_000 + " ms");
+            progress.onProgress("已完成：目标分轨 + 原音", 100);
+            return new Result(targetStem, original, frames, executionSummary);
+        } catch (Exception failure) {
+            if (targetStem != null) targetStem.delete();
+            if (original != null) original.delete();
+            throw failure;
+        } catch (Error failure) {
+            if (targetStem != null) targetStem.delete();
+            if (original != null) original.delete();
+            throw failure;
+        } finally {
+            deleteTree(work);
+        }
+    }
+
+    private static void inferAndWriteTarget(File audio, long frames, float inputScale,
+                                            MdxModelConfig config, MdxModelProfile profile,
+                                            BenchmarkEngine runtime, AudioOutputWriter targetWriter,
+                                            StreamingPcmPreview preview, BenchmarkMetrics metrics,
+                                            AudioTaskControl progress, int chunkCount,
+                                            long[] limitedSamples) throws Exception {
+        long pad = config.GEN_SIZE + config.TRIM - (frames % config.GEN_SIZE);
+        long mixtureLength = config.TRIM + frames + pad;
+        long targetEnd = config.TRIM + frames;
+        float[] chunkInput = new float[config.CHUNK_SIZE * MdxModelConfig.CHANNELS];
+        byte[] inputBytes = new byte[chunkInput.length * Float.BYTES];
+        ByteBuffer specInBytes = ByteBuffer.allocateDirect(config.TENSOR_BYTES).order(ByteOrder.nativeOrder());
+        ByteBuffer specOutBytes = ByteBuffer.allocateDirect(config.TENSOR_BYTES).order(ByteOrder.nativeOrder());
+        FloatBuffer specIn = specInBytes.asFloatBuffer();
+        FloatBuffer specOut = specOutBytes.asFloatBuffer();
+        AudioDsp dsp = new AudioDsp(config);
+        float[] chunkOutput = new float[config.CHUNK_SIZE * MdxModelConfig.CHANNELS];
+        final long[] writerNanos = {0L};
+        TargetChunkSink sink = (samples, count) -> {
+            long writeStart = System.nanoTime();
+            targetWriter.writeInterleaved(samples, count);
+            writerNanos[0] += System.nanoTime() - writeStart;
+            if (preview != null) preview.enqueue(samples, count, progress);
+        };
+        OverlapAdd overlap = new OverlapAdd(config, frames, MdxModelConfig.OUTPUT_MAX_PEAK,
+                sink, limitedSamples);
+        specInBytes.clear();
+        specOutBytes.clear();
+        long warmupStart = System.nanoTime();
+        runtime.infer(specInBytes, specOutBytes);
+        metrics.warmupNanos = System.nanoTime() - warmupStart;
+        progress.onDiagnostic("首个 warm-up 后引擎诊断：" + runtime.diagnostic());
+        progress.onDiagnostic("首个 warm-up 后执行后端判定：" + runtime.executionSummary());
+
+        int chunks = 0;
+        try (RandomAccessFile source = new RandomAccessFile(audio, "r")) {
+            for (long start = 0; start < targetEnd; start += config.STEP) {
+                progress.checkCancelled();
+                int actual = (int) Math.min(config.CHUNK_SIZE, mixtureLength - start);
+                Arrays.fill(chunkInput, 0f);
+                long audioStart = start - config.TRIM;
+                long firstSource = Math.max(0L, audioStart);
+                long lastSource = Math.min(frames, audioStart + config.CHUNK_SIZE);
+                if (lastSource > firstSource) {
+                    int count = Math.toIntExact(lastSource - firstSource);
+                    int chunkOffset = Math.toIntExact(firstSource - audioStart);
+                    int byteCount = Math.multiplyExact(count, MdxModelConfig.CHANNELS * Float.BYTES);
+                    source.seek(firstSource * MdxModelConfig.CHANNELS * Float.BYTES);
+                    source.readFully(inputBytes, 0, byteCount);
+                    FloatBuffer samples = ByteBuffer.wrap(inputBytes, 0, byteCount)
+                            .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                    for (int i = 0; i < count; i++) {
+                        chunkInput[(chunkOffset + i) * 2] = samples.get() * inputScale;
+                        chunkInput[(chunkOffset + i) * 2 + 1] = samples.get() * inputScale;
+                    }
+                }
+                dsp.stft(chunkInput, specIn);
+                specInBytes.position(0);
+                specOutBytes.clear();
+                long inferenceStart = System.nanoTime();
+                runtime.infer(specInBytes, specOutBytes);
+                long inferenceElapsed = System.nanoTime() - inferenceStart;
+                metrics.inferenceNanos += inferenceElapsed;
+                metrics.chunkNanos.add(inferenceElapsed);
+                progress.checkCancelled();
+                specOut.position(0);
+                dsp.istft(specOut, chunkOutput);
+                overlap.add(start, actual, chunkOutput);
+                chunks++;
+                if (chunks == 1 || chunks % Math.max(1, chunkCount / 20) == 0 || chunks == chunkCount) {
+                    int percent = 12 + (int) Math.min(74, 74.0 * chunks / chunkCount);
+                    progress.onProgress(profile.displayName + " 实时推理并写入目标分轨：" + chunks + "/" + chunkCount,
+                            percent);
+                }
+            }
+        }
+        if (chunks != chunkCount) throw new IOException("实时推理分块数量不匹配：" + chunks + "/" + chunkCount);
+        overlap.finish();
+        metrics.chunks = chunks;
+        metrics.outputNanos += writerNanos[0];
+    }
+
+    private static final class OverlapAdd {
+        private final MdxModelConfig config;
+        private final long frames;
+        private final float peakLimit;
+        private final TargetChunkSink sink;
+        private final long targetEnd;
+        private final float[] ringSum;
+        private final float[] ringDivider;
+        private final float[] flushSamples;
+        private final long[] limitedSamples;
+        private long ringBase;
+        private long lastFlush;
+
+        OverlapAdd(MdxModelConfig config, long frames, float peakLimit,
+                   TargetChunkSink sink, long[] limitedSamples) {
+            this.config = config;
+            this.frames = frames;
+            this.peakLimit = peakLimit;
+            this.sink = sink;
+            this.limitedSamples = limitedSamples;
+            this.targetEnd = config.TRIM + frames;
+            int ringCapacity = config.CHUNK_SIZE + config.STEP + 8;
+            this.ringSum = new float[ringCapacity * MdxModelConfig.CHANNELS];
+            this.ringDivider = new float[ringCapacity];
+            this.flushSamples = new float[config.STEP * MdxModelConfig.CHANNELS];
+        }
+
+        void add(long start, int actual, float[] chunkOutput) throws Exception {
+            for (int i = 0; i < actual; i++) {
+                long global = start + i;
+                int ring = Math.toIntExact(global - ringBase);
+                if (ring < 0 || ring >= ringDivider.length) throw new IOException("Internal overlap buffer range error");
+                float weight = actual > 1 ? (float) (0.5 - 0.5 * Math.cos(2.0 * Math.PI * i / (actual - 1))) : 1f;
+                ringSum[ring * 2] += chunkOutput[i * 2] * weight;
+                ringSum[ring * 2 + 1] += chunkOutput[i * 2 + 1] * weight;
+                ringDivider[ring] += weight;
+            }
+            long flushEnd = Math.min(start + config.STEP, targetEnd);
+            if (flushEnd > ringBase) flushRange(ringBase, flushEnd);
+        }
+
+        void finish() throws Exception {
+            if (ringBase < targetEnd) flushRange(ringBase, targetEnd);
+            if (lastFlush < frames) throw new IOException("目标分轨覆盖不完整");
+        }
+
+        private void flushRange(long start, long end) throws Exception {
+            long writeStart = Math.max(start, config.TRIM);
+            long writeEnd = Math.min(end, config.TRIM + frames);
+            if (writeEnd > writeStart) {
+                int count = Math.toIntExact(writeEnd - writeStart);
+                if (count > flushSamples.length / MdxModelConfig.CHANNELS) {
+                    throw new IOException("Overlap flush buffer too small");
+                }
+                int offset = 0;
+                for (long global = writeStart; global < writeEnd; global++) {
+                    int ring = Math.toIntExact(global - start);
+                    float divider = ringDivider[ring];
+                    float left = divider > 1.0e-10f ? ringSum[ring * 2] / divider : 0f;
+                    float right = divider > 1.0e-10f ? ringSum[ring * 2 + 1] / divider : 0f;
+                    float scaledLeft = safeOutputSample(left);
+                    float scaledRight = safeOutputSample(right);
+                    flushSamples[offset++] = scaledLeft;
+                    flushSamples[offset++] = scaledRight;
+                }
+                sink.write(flushSamples, count);
+                lastFlush = writeEnd - config.TRIM;
+            } else {
+                lastFlush = Math.max(lastFlush, Math.max(0L, writeEnd - config.TRIM));
+            }
+            int clearCount = Math.toIntExact(end - start);
+            int remaining = ringDivider.length - clearCount;
+            if (remaining < 0) throw new IOException("Overlap buffer flush exceeds its capacity");
+            System.arraycopy(ringSum, clearCount * 2, ringSum, 0, remaining * 2);
+            System.arraycopy(ringDivider, clearCount, ringDivider, 0, remaining);
+            Arrays.fill(ringSum, remaining * 2, ringSum.length, 0f);
+            Arrays.fill(ringDivider, remaining, ringDivider.length, 0f);
+            ringBase = end;
+        }
+
+        private float safeOutputSample(double value) throws IOException {
+            if (!Double.isFinite(value)) throw new IOException("目标分轨重建产生非有限 PCM");
+            if (value > peakLimit) {
+                limitedSamples[0]++;
+                return peakLimit;
+            }
+            if (value < -peakLimit) {
+                limitedSamples[0]++;
+                return -peakLimit;
+            }
+            return (float) value;
+        }
+    }
+
+    private static void copyOriginal(File source, File destination, AudioTaskControl progress) throws Exception {
+        if (source == null || !source.isFile()) throw new IOException("未保留原始输入文件，无法输出原音副本");
+        try (FileInputStream input = new FileInputStream(source);
+             FileOutputStream output = new FileOutputStream(destination)) {
+            byte[] buffer = new byte[64 * 1024];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                progress.checkCancelled();
+                output.write(buffer, 0, count);
+            }
+            output.getFD().sync();
+        }
+    }
+
+    private static int expectedChunkCount(long frames, MdxModelConfig config) throws IOException {
+        try {
+            long targetEnd = Math.addExact((long) config.TRIM, frames);
+            long count = Math.addExact(targetEnd, config.STEP - 1L) / config.STEP;
+            if (count <= 0 || count > Integer.MAX_VALUE) throw new IOException("音频分块数量超出支持范围");
+            return (int) count;
+        } catch (ArithmeticException e) {
+            throw new IOException("音频分块数量溢出", e);
+        }
+    }
+
+    private static double peak(File file, long frames, AudioTaskControl progress) throws Exception {
+        double max = 0.0;
+        byte[] bytes = new byte[64 * 1024 * MdxModelConfig.CHANNELS * Float.BYTES];
+        try (RandomAccessFile input = new RandomAccessFile(file, "r")) {
+            ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+            long done = 0;
+            while (done < frames) {
+                progress.checkCancelled();
+                int count = (int) Math.min(64 * 1024, frames - done);
+                int n = count * MdxModelConfig.CHANNELS * Float.BYTES;
+                input.readFully(bytes, 0, n);
+                buffer.position(0).limit(n);
+                FloatBuffer values = buffer.asFloatBuffer();
+                while (values.hasRemaining()) {
+                    float value = values.get();
+                    if (!Float.isFinite(value)) throw new IOException("音频包含非有限数值");
+                    max = Math.max(max, Math.abs(value));
+                }
+                done += count;
+            }
+        }
+        return max;
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        File file = new File(dir, name);
+        if (!file.exists()) return file;
+        int dot = name.lastIndexOf('.');
+        String stem = dot >= 0 ? name.substring(0, dot) : name;
+        String ext = dot >= 0 ? name.substring(dot) : "";
+        int i = 2;
+        while (true) {
+            file = new File(dir, stem + " (" + i++ + ")" + ext);
+            if (!file.exists()) return file;
+        }
+    }
+
+    private static String originalExtension(String inputName) {
+        if (inputName == null) return ".audio";
+        String safe = inputName.replaceAll("[\\\\/:*?\"<>|]", "_");
+        int dot = safe.lastIndexOf('.');
+        if (dot < 0 || dot == safe.length() - 1) return ".audio";
+        String extension = safe.substring(dot);
+        return extension.matches("\\.[A-Za-z0-9]{1,10}") ? extension : ".audio";
+    }
+
+    private static void checkOutputSpace(File outDir, long frames, int trackCount,
+                                         AudioOutputFormat format, int mp3BitrateKbps,
+                                         long additionalBytes) throws IOException {
+        long oneTrackBytes = estimatedOutputBytes(frames, format, mp3BitrateKbps);
+        long required;
+        try {
+            required = Math.addExact(Math.addExact(Math.multiplyExact(oneTrackBytes, trackCount), additionalBytes),
+                    8L * 1024 * 1024);
+        } catch (ArithmeticException e) {
+            throw new IOException("输出空间估算溢出", e);
+        }
+        if (additionalBytes < 0 || outDir.getUsableSpace() < required) {
+            throw new IOException("可用存储不足，目标分轨与原音副本预计至少需要 " +
+                    (required / (1024 * 1024)) + " MB");
+        }
+    }
+
+    private static long estimatedOutputBytes(long frames, AudioOutputFormat format,
+                                             int mp3BitrateKbps) throws IOException {
+        try {
+            switch (format) {
+                case WAV:
+                    long wavBytes = Math.multiplyExact(frames, 4L);
+                    if (wavBytes > 0xffff_ffffL - 36L) {
+                        throw new IOException("单轨 WAV 输出会超过 4 GB RIFF 上限，请先拆分音频");
+                    }
+                    return wavBytes;
+                case MP3:
+                    if (mp3BitrateKbps != 128 && mp3BitrateKbps != 192 &&
+                            mp3BitrateKbps != 256 && mp3BitrateKbps != 320) {
+                        throw new IOException("不支持的 MP3 码率：" + mp3BitrateKbps + " kbps");
+                    }
+                    long encodedBits = Math.multiplyExact(frames, (long) mp3BitrateKbps * 1000L);
+                    long bitsPerSecond = (long) MdxModelConfig.SAMPLE_RATE * 8L;
+                    return Math.addExact((encodedBits + bitsPerSecond - 1L) / bitsPerSecond, 7200L);
+                case FLAC:
+                    long pcmBytes = Math.multiplyExact(frames, 6L);
+                    long flacFrameOverhead = Math.multiplyExact((frames + 4095L) / 4096L, 64L);
+                    return Math.addExact(Math.addExact(pcmBytes, flacFrameOverhead), 64L * 1024L);
+                default:
+                    throw new IOException("不支持的音频输出格式：" + format);
+            }
+        } catch (ArithmeticException e) {
+            throw new IOException("输出空间估算溢出", e);
+        }
+    }
+
+    private static void deleteTree(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) for (File child : children) deleteTree(child);
+        }
+        // These paths are exclusively created under this app's cache directory.
+        file.delete();
+    }
+}
