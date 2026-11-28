@@ -1,6 +1,7 @@
 package com.meng.audio;
 
 import android.app.Activity;
+import android.Manifest;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -22,9 +23,7 @@ import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
-import androidx.core.content.FileProvider;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
@@ -44,6 +43,7 @@ public final class MainActivity extends Activity {
     private static final int PICK_MODEL = 12;
     private static final int PICK_RUNTIME = 13;
     private static final int PICK_SAVE_OUTPUT = 14;
+    private static final int REQUEST_DOWNLOAD_PERMISSION = 15;
     private static final String BACKEND_QNN_DIRECT = "qnn-direct";
     private static final String PREF_OUTPUT_FORMAT = "output_format";
     private static final String PREF_MP3_BITRATE = "mp3_bitrate_kbps";
@@ -63,11 +63,13 @@ public final class MainActivity extends Activity {
     private volatile AudioOutputFormat selectedOutputFormat = AudioOutputFormat.MP3;
     private volatile int selectedMp3BitrateKbps = Mp3Writer.DEFAULT_BITRATE_KBPS;
     private volatile String preparedProfileId = "";
-    private volatile List<File> latestOutputFiles = Collections.emptyList();
+    private volatile List<Uri> latestOutputUris = Collections.emptyList();
+    private volatile List<String> latestOutputNames = Collections.emptyList();
     private volatile StreamingPcmPreview activePreview;
     private volatile boolean externalResultPending;
     private volatile boolean pendingExternalRun;
-    private List<File> pendingSaveFiles = Collections.emptyList();
+    private List<Uri> pendingSaveUris = Collections.emptyList();
+    private List<String> pendingSaveNames = Collections.emptyList();
     private int pendingSaveIndex;
     private int savedOutputCount;
     private List<QnnTargetCatalog.ProfileDef> selectableProfiles = Collections.emptyList();
@@ -223,7 +225,7 @@ public final class MainActivity extends Activity {
         mp3BitrateSelector.setAdapter(bitrateAdapter);
         mp3BitrateSelector.setSelection(indexOfBitrate(selectedMp3BitrateKbps), false);
         content.addView(mp3BitrateSelector, withTop(matchWrap(), 2));
-        content.addView(text("此设置仅用于编码目标分轨；原音文件会按原格式逐字节保留。WAV 为 PCM16，FLAC 为 24-bit 无损编码。", 12, false),
+        content.addView(text("此设置同时用于人声与伴奏残差两轨；成品保存到公共 Download/AudioRuntimeBenchmark，不再另存原音副本。WAV 为 PCM16，FLAC 为 24-bit 无损编码。", 12, false),
                 withTop(matchWrap(), 4));
         outputFormatSelector.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
@@ -256,7 +258,7 @@ public final class MainActivity extends Activity {
                 ? "开始 QNN HTP v" + selectedProfile.htpArch() + " 实时分块推理"
                 : "开始 QNN 实时分块推理";
         addTaskButton(content, runLabel, BACKEND_QNN_DIRECT);
-        content.addView(text("每个推理分块完成后立即重建并流式写入目标分轨；不生成持久缓存或伴奏残差。CPU 执行路径不启用。", 12, false), withTop(matchWrap(), 8));
+        content.addView(text("单遍 QNN 推理会流式生成所选模型的人声轨，并由缩放后的原音减人声得到伴奏残差；两轨按当前格式写入公共 Download。CPU 执行路径不启用。", 12, false), withTop(matchWrap(), 8));
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
@@ -392,7 +394,8 @@ public final class MainActivity extends Activity {
         precompiledQnnPackage = null;
         qnnReady = false;
         preparedProfileId = "";
-        latestOutputFiles = Collections.emptyList();
+        latestOutputUris = Collections.emptyList();
+        latestOutputNames = Collections.emptyList();
         if (modelTitle != null) modelTitle.setText(resolved.targetSummary() + " · " + resolved.displayName);
         if (modelDescription != null) modelDescription.setText(resolved.geometrySummary());
         if (qnnSelection != null) qnnSelection.setText("正在检查外部模型与 Runtime：" + resolved.displayName + "…");
@@ -421,6 +424,17 @@ public final class MainActivity extends Activity {
             if (selectableProfiles.get(i).id.equals(selectedProfile.id)) return i;
         }
         return 0;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_DOWNLOAD_PERMISSION) return;
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            runBackend(BACKEND_QNN_DIRECT);
+        } else {
+            setStatus("未获公共 Download 目录权限 · 未开始推理");
+        }
     }
 
     @Override
@@ -556,6 +570,12 @@ public final class MainActivity extends Activity {
             setStatus("请先导入所选模型和 " + activeProfile.targetSummary() + " Runtime");
             return;
         }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQUEST_DOWNLOAD_PERMISSION);
+            setStatus("请允许访问公共 Download 目录后再开始推理");
+            return;
+        }
 
         AudioOutputFormat activeOutputFormat = selectedOutputFormat;
         int activeMp3BitrateKbps = selectedMp3BitrateKbps;
@@ -568,7 +588,7 @@ public final class MainActivity extends Activity {
         progressBar.setProgress(0);
         String selectedName = audioName;
         Uri selectedUri = audioUri;
-        appendLog("\n=== 开始 QNN HTP v" + activeProfile.htpArch() + " 实时分块目标分轨任务 ===");
+        appendLog("\n=== 开始 QNN HTP v" + activeProfile.htpArch() + " 实时生成人声与伴奏残差 ===");
         appendLog("音频=" + selectedName + "；模型 profile=" + activeProfile.displayName + "；" +
                 activeProfile.geometrySummary() + "；binary=" + selectedModel.getName() + "；overlap=12.5%" +
                 "；输出=" + activeOutputFormat.label +
@@ -593,7 +613,7 @@ public final class MainActivity extends Activity {
                     });
                     previewRef[0] = preview;
                     activePreview = preview;
-                    appendLog("实时目标分轨试听已启用：每个 overlap-add 分块会在后续 QNN 推理继续时送入 AudioTrack。");
+                    appendLog("实时人声试听已启用：每个 overlap-add 人声分块会在后续 QNN 推理继续时送入 AudioTrack。");
                 }
                 BenchmarkMetrics metrics = new BenchmarkMetrics();
                 AudioTaskControl control = new AudioTaskControl() {
@@ -613,17 +633,18 @@ public final class MainActivity extends Activity {
                 if (!result.executionSummary.startsWith("QNN_HTP_DIRECT_OK |")) {
                     throw new IllegalStateException("未取得 QNN HTP graphExecute 成功标记；拒绝报告为分离成功");
                 }
-                latestOutputFiles = result.files;
+                latestOutputUris = result.outputUris;
+                latestOutputNames = result.outputNames;
                 if (preview != null) preview.finish();
                 appendLog("QNN_HTP_STREAMING_SEPARATION_COMPLETE | frames=" + result.frames +
-                        "；输出=模型目标分轨(" + result.targetStem.getName() + ") + 原音(" + result.original.getName() +
-                        ")；不生成伴奏残差或持久缓存" +
+                        "；输出=人声(" + result.outputNames.get(0) + ") + 伴奏残差(" + result.outputNames.get(1) +
+                        ")；目录=Download/AudioRuntimeBenchmark；成功写入后清理本次应用缓存副本；不保存原音副本或持久缓存" +
                         (activeOutputFormat == AudioOutputFormat.MP3 ? "；MP3 bitrate=" + activeMp3BitrateKbps + " kbps" : "") +
                         "；CPU_SESSION=disabled; fallback=none");
                 appendLog("最终执行判定：" + result.executionSummary);
                 setStatus(executionStatus(result.executionSummary, activeProfile.htpArch()));
                 appendLog("运行后进程 PSS=" + Debug.getPss() + " KiB；thermal=" + thermalStatus());
-                completeExternalResult(result.files, null);
+                completeExternalResult(result.outputUris, null);
             } catch (InterruptedException e) {
                 if (preview != null) preview.cancel();
                 appendLog("QNN_TASK_CANCELLED | " + concise(e) + "; CPU_SESSION=disabled; fallback=none");
@@ -631,7 +652,8 @@ public final class MainActivity extends Activity {
                 completeExternalResult(null, "分离任务已取消");
             } catch (Throwable e) {
                 if (preview != null) preview.cancel();
-                latestOutputFiles = Collections.emptyList();
+                latestOutputUris = Collections.emptyList();
+                latestOutputNames = Collections.emptyList();
                 appendLog("QNN_RUN_FAILED_NO_CPU | " + concise(e) + "; CPU_SESSION=disabled; fallback=none");
                 setStatus("运行失败 · QNN only · CPU session 未启动 · 详见日志");
                 completeExternalResult(null, concise(e));
@@ -656,24 +678,21 @@ public final class MainActivity extends Activity {
     }
 
     private void shareOutputs() {
-        if (latestOutputFiles == null || latestOutputFiles.isEmpty()) {
+        if (latestOutputUris == null || latestOutputUris.isEmpty()) {
             Toast.makeText(this, "暂无可分享的分离输出", Toast.LENGTH_SHORT).show();
             return;
         }
         try {
-            ArrayList<Uri> uris = new ArrayList<>();
-            for (File file : latestOutputFiles) {
-                if (file != null && file.isFile()) uris.add(FileProvider.getUriForFile(this, getPackageName() + ".files", file));
-            }
+            ArrayList<Uri> uris = new ArrayList<>(latestOutputUris);
             if (uris.isEmpty()) throw new IllegalStateException("输出文件不存在");
             Intent share = new Intent(Intent.ACTION_SEND_MULTIPLE);
             share.setType("audio/*");
             share.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
             share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            ClipData clip = ClipData.newUri(getContentResolver(), "潮汐目标分轨与原音", uris.get(0));
+            ClipData clip = ClipData.newUri(getContentResolver(), "潮汐人声与伴奏残差", uris.get(0));
             for (int i = 1; i < uris.size(); i++) clip.addItem(new ClipData.Item(uris.get(i)));
             share.setClipData(clip);
-            startActivity(Intent.createChooser(share, "分享目标分轨与原音"));
+            startActivity(Intent.createChooser(share, "分享人声与伴奏残差"));
         } catch (Exception e) {
             Toast.makeText(this, "分享失败：" + concise(e), Toast.LENGTH_LONG).show();
         }
@@ -681,45 +700,44 @@ public final class MainActivity extends Activity {
 
     private void saveOutputs() {
         if (busy) return;
-        ArrayList<File> existing = new ArrayList<>();
-        if (latestOutputFiles != null) {
-            for (File file : latestOutputFiles) if (file != null && file.isFile()) existing.add(file);
-        }
-        if (existing.isEmpty()) {
+        if (latestOutputUris == null || latestOutputUris.isEmpty()) {
             Toast.makeText(this, "暂无可保存的分离输出", Toast.LENGTH_SHORT).show();
             return;
         }
-        pendingSaveFiles = existing;
+        pendingSaveUris = new ArrayList<>(latestOutputUris);
+        pendingSaveNames = new ArrayList<>(latestOutputNames);
         pendingSaveIndex = 0;
         savedOutputCount = 0;
         launchNextSavePicker();
     }
 
     private void launchNextSavePicker() {
-        if (pendingSaveIndex >= pendingSaveFiles.size()) {
+        if (pendingSaveIndex >= pendingSaveUris.size()) {
             int count = savedOutputCount;
-            pendingSaveFiles = Collections.emptyList();
+            pendingSaveUris = Collections.emptyList();
+            pendingSaveNames = Collections.emptyList();
             pendingSaveIndex = 0;
             Toast.makeText(this, "已保存 " + count + " 个音频文件", Toast.LENGTH_LONG).show();
             return;
         }
-        File source = pendingSaveFiles.get(pendingSaveIndex);
+        String sourceName = pendingSaveNames.get(pendingSaveIndex);
         Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         picker.addCategory(Intent.CATEGORY_OPENABLE);
-        picker.setType(outputMimeType(source));
-        picker.putExtra(Intent.EXTRA_TITLE, source.getName());
+        picker.setType(outputMimeType(sourceName));
+        picker.putExtra(Intent.EXTRA_TITLE, sourceName);
         picker.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         try {
             startActivityForResult(picker, PICK_SAVE_OUTPUT);
         } catch (Exception e) {
             Toast.makeText(this, "无法打开系统保存位置：" + concise(e), Toast.LENGTH_LONG).show();
-            pendingSaveFiles = Collections.emptyList();
+            pendingSaveUris = Collections.emptyList();
+            pendingSaveNames = Collections.emptyList();
             pendingSaveIndex = 0;
         }
     }
 
-    private String outputMimeType(File file) {
-        String name = file == null ? "" : file.getName().toLowerCase(Locale.ROOT);
+    private String outputMimeType(String fileName) {
+        String name = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
         if (name.endsWith(".wav")) return "audio/wav";
         if (name.endsWith(".mp3")) return "audio/mpeg";
         if (name.endsWith(".flac")) return "audio/flac";
@@ -732,16 +750,17 @@ public final class MainActivity extends Activity {
     }
 
     private void saveCurrentOutputTo(Uri destination) {
-        if (pendingSaveIndex < 0 || pendingSaveIndex >= pendingSaveFiles.size()) {
+        if (pendingSaveIndex < 0 || pendingSaveIndex >= pendingSaveUris.size()) {
             cancelSaveFlow();
             return;
         }
-        File source = pendingSaveFiles.get(pendingSaveIndex);
+        Uri source = pendingSaveUris.get(pendingSaveIndex);
         setBusy(true);
         worker.execute(() -> {
             String error = null;
-            try (InputStream input = new FileInputStream(source);
+            try (InputStream input = getContentResolver().openInputStream(source);
                  OutputStream output = getContentResolver().openOutputStream(destination)) {
+                if (input == null) throw new java.io.IOException("公共 Download 源文件不可读取");
                 if (output == null) throw new java.io.IOException("系统未提供可写目标");
                 byte[] buffer = new byte[64 * 1024];
                 int count;
@@ -757,7 +776,8 @@ public final class MainActivity extends Activity {
                 setBusy(false);
                 if (resultError != null) {
                     Toast.makeText(this, "保存失败：" + resultError, Toast.LENGTH_LONG).show();
-                    pendingSaveFiles = Collections.emptyList();
+                    pendingSaveUris = Collections.emptyList();
+                    pendingSaveNames = Collections.emptyList();
                     pendingSaveIndex = 0;
                     return;
                 }
@@ -770,7 +790,8 @@ public final class MainActivity extends Activity {
 
     private void cancelSaveFlow() {
         int count = savedOutputCount;
-        pendingSaveFiles = Collections.emptyList();
+        pendingSaveUris = Collections.emptyList();
+        pendingSaveNames = Collections.emptyList();
         pendingSaveIndex = 0;
         Toast.makeText(this, count == 0 ? "已取消保存" : "已保存 " + count + " 个文件，其余已取消",
                 Toast.LENGTH_LONG).show();
@@ -782,7 +803,7 @@ public final class MainActivity extends Activity {
         runBackend(BACKEND_QNN_DIRECT);
     }
 
-    private void completeExternalResult(List<File> files, String error) {
+    private void completeExternalResult(List<Uri> files, String error) {
         if (!externalResultPending) return;
         externalResultPending = false;
         runOnUiThread(() -> {
@@ -794,15 +815,10 @@ public final class MainActivity extends Activity {
                 return;
             }
             try {
-                ArrayList<Uri> uris = new ArrayList<>();
-                for (File file : files) {
-                    if (file != null && file.isFile()) {
-                        uris.add(FileProvider.getUriForFile(this, getPackageName() + ".files", file));
-                    }
-                }
+                ArrayList<Uri> uris = new ArrayList<>(files);
                 if (uris.isEmpty()) throw new IllegalStateException("输出文件不存在");
                 result.putParcelableArrayListExtra(SaltAudioContract.EXTRA_OUTPUT_URIS, uris);
-                ClipData clip = ClipData.newUri(getContentResolver(), "潮汐分离结果", uris.get(0));
+                ClipData clip = ClipData.newUri(getContentResolver(), "潮汐人声与伴奏残差", uris.get(0));
                 for (int i = 1; i < uris.size(); i++) clip.addItem(new ClipData.Item(uris.get(i)));
                 result.setClipData(clip);
                 result.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
