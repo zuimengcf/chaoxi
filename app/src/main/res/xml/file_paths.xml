@@ -1,3 +1,4 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <external-files-path name="benchmark_outputs" path="Music/AudioRuntimeBenchmark/" />
+    <external-path name="public_download_outputs" path="Download/AudioRuntimeBenchmark/" />
 </paths>
