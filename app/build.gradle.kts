@@ -14,8 +14,8 @@ android {
         applicationId = "com.meng.audio"
         minSdk = 27
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.6.2"
+        versionCode = 23
+        versionName = "1.3.0"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -24,6 +24,8 @@ android {
 
     buildFeatures {
         buildConfig = true
+        // 不使用 AIDL：本机 SDK 的 aidl 工具是 x86-64 二进制，arm64 环境无法执行。
+        // 分离服务改用 ChaoxiContract + SeparationBinder 手写 Binder 协议，功能等价。
     }
 
     compileOptions {

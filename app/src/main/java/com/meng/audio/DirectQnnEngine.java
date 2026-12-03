@@ -50,6 +50,11 @@ final class DirectQnnEngine implements BenchmarkEngine {
         }
     }
 
+    /** 当前是否已持有一个可用的 QNN context；共享引擎据此决定是否跳过加载。 */
+    synchronized boolean isLoaded() {
+        return nativeHandle != 0;
+    }
+
     /** Bind the target (SoC + HTP arch) before loadModel; called by the pipeline. */
     void configureTarget(MdxModelProfile profile) {
         this.htpArch = profile.htpArch();

@@ -79,6 +79,7 @@ final class SincResampler {
         try (RandomAccessFile in = new RandomAccessFile(source, "r");
              RandomAccessFile out = new RandomAccessFile(target, "rw")) {
             out.setLength(0);
+            int lastPct = -1;
             for (long outStart = 0; outStart < targetFrames; outStart += OUTPUT_BLOCK) {
                 control.checkCancelled();
                 int count = (int) Math.min(OUTPUT_BLOCK, targetFrames - outStart);
@@ -122,8 +123,8 @@ final class SincResampler {
                     output.put((float) left).put((float) right);
                 }
                 out.write(outputBytes, 0, count * 2 * Float.BYTES);
-                int pct = 5 + (int) (3.0 * Math.min(targetFrames, outStart + count) / targetFrames);
-                control.onProgress("重采样至 44.1 kHz", pct);
+                int pct = 12 + (int) (6.0 * Math.min(targetFrames, outStart + count) / targetFrames);
+                if (pct != lastPct) { lastPct = pct; control.onProgress("重采样至 44.1 kHz", pct); }
             }
         }
         return targetFrames;

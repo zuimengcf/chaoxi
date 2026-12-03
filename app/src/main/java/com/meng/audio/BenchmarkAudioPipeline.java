@@ -12,11 +12,49 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /** Single-pass QNN inference streaming vocals and mixture-minus-vocals into public Downloads. */
 final class BenchmarkAudioPipeline {
+    /**
+     * 进程内共享的 QNN 引擎。
+     *
+     * 键是「HTP 目标 + context binary 绝对路径」：换了模型或换了 SoC 变体才重建，
+     * 同一份模型反复分离时直接复用已加载好的 context。
+     */
+    private static volatile DirectQnnEngine sharedEngineInstance;
+    private static volatile String sharedEngineKey;
+
+    private static synchronized DirectQnnEngine sharedEngine(MdxModelProfile profile, File binary)
+            throws Exception {
+        String key = profile.targetSummary() + "|" + profile.graphName + "|"
+                + binary.getCanonicalPath() + "|" + binary.length();
+        DirectQnnEngine current = sharedEngineInstance;
+        if (current != null && key.equals(sharedEngineKey) && current.isLoaded()) return current;
+        if (current != null) {
+            // 模型或目标变了：释放旧 context 再换新的。
+            current.close();
+        }
+        DirectQnnEngine fresh = new DirectQnnEngine();
+        fresh.configureTarget(profile);
+        sharedEngineInstance = fresh;
+        sharedEngineKey = key;
+        return fresh;
+    }
+
+    /** 服务进程退出时释放 context（由 SeparationService 兜底调用）。 */
+    static synchronized void releaseSharedEngine() {
+        DirectQnnEngine current = sharedEngineInstance;
+        sharedEngineInstance = null;
+        sharedEngineKey = null;
+        if (current != null) current.close();
+    }
+
     private interface TargetChunkSink {
-        void write(float[] interleavedStereo, int frames) throws Exception;
+        /**
+         * @param startFrame 本块在源曲时间轴上的起始帧号（已扣除 MDX 的 TRIM 头部）
+         */
+        void write(float[] interleavedStereo, int frames, long startFrame) throws Exception;
     }
 
     static final class Result {
@@ -39,7 +77,7 @@ final class BenchmarkAudioPipeline {
     static Result separate(Context context, Uri uri, String inputName, MdxModelProfile profile,
                            File model, AudioOutputFormat outputFormat,
                            int mp3BitrateKbps, BenchmarkMetrics metrics,
-                           AudioTaskControl progress, StreamingPcmPreview preview) throws Exception {
+                           AudioTaskControl progress, PcmStreamSink preview) throws Exception {
         long endToEndStart = System.nanoTime();
         if (profile.demucs) throw new IllegalArgumentException("HTDemucs uses its dedicated time-domain pipeline");
         if (model == null || !model.isFile()) {
@@ -74,6 +112,7 @@ final class BenchmarkAudioPipeline {
             int chunkCount = expectedChunkCount(frames, config);
             checkOutputSpace(outputWork, frames, 4, outputFormat, mp3BitrateKbps, 0L);
 
+            progress.onProgress("分析输入峰值", 18);
             double inputPeak = peak(audio44k, frames, progress);
             float inputScale = inputPeak > MdxModelConfig.OUTPUT_MAX_PEAK
                     ? (float) (MdxModelConfig.OUTPUT_MAX_PEAK / inputPeak) : 1f;
@@ -86,38 +125,94 @@ final class BenchmarkAudioPipeline {
                     imported.baseName + "_qnn-htp_Accompaniment." + outputFormat.extension);
             String executionSummary;
             long inferenceElapsed = 0L;
-            BenchmarkEngine runtime = new DirectQnnEngine();
+            progress.onProgress("校验模型与 Runtime", 19);
+            QnnRuntimePackage.validateInstalled(context, profile);
+            PrecompiledQnnPackage.Imported checkedModel = PrecompiledQnnPackage.findInstalled(context, profile);
+            if (checkedModel == null || !checkedModel.binary.isFile() ||
+                    !checkedModel.binarySha256.equals(profile.contextBinarySha256()) ||
+                    !checkedModel.binary.getCanonicalFile().equals(model.getCanonicalFile())) {
+                throw new IOException("所选 " + profile.targetSummary() + " Context Binary 未通过 profile 校验");
+            }
+            // 引擎跨任务复用。
+            //
+            // QNN context binary 的加载（建 HTP device、映射权重、编译图）是秒级的，
+            // 而一次分离的推理本身往往只要几十秒。以前每个任务都 new 一个引擎、
+            // 结束时 close 掉，等于每次分离都白等一遍框架加载——连续分离几首歌
+            // 的体感就是「服务一直在加载」。
+            // 这里改为进程内单例：模型与 HTP 目标不变就直接沿用已建好的 context。
+            DirectQnnEngine engine = sharedEngine(profile, checkedModel.binary);
+            BenchmarkEngine runtime = engine;
+            long modelLoadStart = System.nanoTime();
+            String runtimeVersion;
+            if (engine.isLoaded()) {
+                runtimeVersion = engine.label();
+                metrics.modelLoadNanos = 0L;
+                progress.onProgress("引擎已在内存，跳过框架加载", 20);
+            } else {
+                synchronized (engine) {
+                    if (engine.isLoaded()) {
+                        runtimeVersion = engine.label();
+                        metrics.modelLoadNanos = 0L;
+                    } else {
+                        // 建 HTP device + 映射权重 + 编译图是秒级的活，
+                        // 单独发一帧让进度条停在「正在加载」而不是一格不动。
+                        progress.onProgress("加载 QNN 框架（HTP 上下文）", 20);
+                        runtimeVersion = engine.loadModel(context, checkedModel.binary.getAbsolutePath(),
+                                Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors())),
+                                profile.graphName, profile.dimF, profile.dimT);
+                        metrics.modelLoadNanos = System.nanoTime() - modelLoadStart;
+                    }
+                }
+            }
             try {
-                if (runtime instanceof DirectQnnEngine) {
-                    ((DirectQnnEngine) runtime).configureTarget(profile);
-                }
-                QnnRuntimePackage.validateInstalled(context, profile);
-                PrecompiledQnnPackage.Imported checkedModel = PrecompiledQnnPackage.findInstalled(context, profile);
-                if (checkedModel == null || !checkedModel.binary.isFile() ||
-                        !checkedModel.binarySha256.equals(profile.contextBinarySha256()) ||
-                        !checkedModel.binary.getCanonicalFile().equals(model.getCanonicalFile())) {
-                    throw new IOException("所选 " + profile.targetSummary() + " Context Binary 未通过 profile 校验");
-                }
-                long modelLoadStart = System.nanoTime();
-                String runtimeVersion = runtime.loadModel(context, checkedModel.binary.getAbsolutePath(),
-                        Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors())),
-                        profile.graphName, profile.dimF, profile.dimT);
-                metrics.modelLoadNanos = System.nanoTime() - modelLoadStart;
                 metrics.engineInfo = runtime.diagnostic();
                 progress.onDiagnostic("引擎加载诊断：" + runtime.diagnostic());
-                progress.onProgress(runtime.label() + " " + runtimeVersion + " 已加载", 8);
+                progress.onProgress(runtime.label() + " " + runtimeVersion + " 已加载", 21);
 
                 long inferenceStart = System.nanoTime();
                 long[] limitedSamples = {0L, 0L};
-                try (AudioOutputWriter vocalsWriter = AudioOutputWriter.create(
-                             vocalsFile, MdxModelConfig.SAMPLE_RATE, outputFormat, mp3BitrateKbps);
-                     AudioOutputWriter accompanimentWriter = AudioOutputWriter.create(
-                             accompanimentFile, MdxModelConfig.SAMPLE_RATE, outputFormat, mp3BitrateKbps)) {
-                    inferAndWriteTarget(audio44k, frames, inputScale, config, profile,
-                            runtime, vocalsWriter, accompanimentWriter, preview, metrics, progress,
-                            chunkCount, limitedSamples);
+                progress.onDiagnostic("输出编码：" + outputFormat.label
+                        + (outputFormat.usesBitrate() ? " · " + mp3BitrateKbps + " kbps" : "")
+                        + " · 独立编码线程 + 4 块有界队列，推理线程写完队列即继续，不等磁盘");
+                long writerOpenStart = System.nanoTime();
+                AudioOutputWriter vocalsWriter = AudioOutputWriter.create(
+                        vocalsFile, MdxModelConfig.SAMPLE_RATE, outputFormat, mp3BitrateKbps);
+                AudioOutputWriter accompanimentWriter;
+                try {
+                    accompanimentWriter = AudioOutputWriter.create(
+                            accompanimentFile, MdxModelConfig.SAMPLE_RATE, outputFormat, mp3BitrateKbps);
+                } catch (Exception openFailure) {
+                    vocalsWriter.close();
+                    throw openFailure;
                 }
+                progress.onDiagnostic("编码器就绪：两条编码链初始化耗时 " +
+                        (System.nanoTime() - writerOpenStart) / 1_000_000 + " ms");
+                AsyncAudioWriter async = new AsyncAudioWriter(vocalsWriter, accompanimentWriter);
+                long encodeStart = System.nanoTime();
+                boolean inferOk = false;
+                try {
+                    inferAndWriteTarget(audio44k, frames, inputScale, config, profile,
+                            runtime, async, preview, metrics, progress,
+                            chunkCount, limitedSamples);
+                    inferOk = true;
+                } finally {
+                    try {
+                        async.close();
+                    } catch (IOException encodeFailure) {
+                        // 推理已经失败时，编码收尾错误不该掩盖原始故障
+                        if (inferOk) throw encodeFailure;
+                    }
+                }
+                long encodeElapsed = System.nanoTime() - encodeStart;
+                metrics.backpressureNanos = async.backpressureMillis() * 1_000_000L;
+                metrics.encodedFrames = async.enqueuedFrames();
                 inferenceElapsed = System.nanoTime() - inferenceStart;
+                progress.onDiagnostic("实时推理完成：分块 " + chunkCount + " 个，推理+编码墙钟 "
+                        + encodeElapsed / 1_000_000 + " ms；推理线程被编码反压等待 "
+                        + async.backpressureMillis() + " ms（占 "
+                        + String.format(Locale.ROOT, "%.1f%%",
+                        encodeElapsed > 0 ? async.backpressureMillis() * 100.0 / (encodeElapsed / 1_000_000.0) : 0.0)
+                        + "），已编码 " + async.enqueuedFrames() + " 帧");
                 executionSummary = runtime.executionSummary();
                 if (!executionSummary.startsWith("QNN_HTP_DIRECT_OK |")) {
                     throw new IOException("QNN HTP 未返回 graphExecute 成功标记，拒绝报告为分离成功");
@@ -128,7 +223,7 @@ final class BenchmarkAudioPipeline {
                             "；未做整曲缓存或二次推理");
                 }
             } finally {
-                runtime.close();
+                // 刻意不 close：QNN context 留给下一次分离复用。
             }
 
             long outputStart = System.nanoTime();
@@ -169,9 +264,8 @@ final class BenchmarkAudioPipeline {
 
     private static void inferAndWriteTarget(File audio, long frames, float inputScale,
                                             MdxModelConfig config, MdxModelProfile profile,
-                                            BenchmarkEngine runtime, AudioOutputWriter vocalsWriter,
-                                            AudioOutputWriter accompanimentWriter,
-                                            StreamingPcmPreview preview, BenchmarkMetrics metrics,
+                                            BenchmarkEngine runtime, AsyncAudioWriter async,
+                                            PcmStreamSink preview, BenchmarkMetrics metrics,
                                             AudioTaskControl progress, int chunkCount,
                                             long[] limitedSamples) throws Exception {
         RandomAccessFile reference = new RandomAccessFile(audio, "r");
@@ -191,8 +285,13 @@ final class BenchmarkAudioPipeline {
         byte[] referenceBytes = new byte[config.STEP * MdxModelConfig.CHANNELS * Float.BYTES];
         final long[] writerNanos = {0L};
         final long[] writtenFrames = {0L};
+        // 分块内各项开销的累计计时，用来回答「除了推理，时间都被谁吃掉了」
+        final long[] readNanos = {0L};
+        final long[] stftNanos = {0L};
+        final long[] istftNanos = {0L};
+        final long[] overlapNanos = {0L};
         OverlapAdd overlap = new OverlapAdd(config, frames, MdxModelConfig.OUTPUT_MAX_PEAK,
-                (samples, count) -> {
+                (samples, count, startFrame) -> {
                     int bytes = Math.multiplyExact(count, MdxModelConfig.CHANNELS * Float.BYTES);
                     reference.seek(Math.multiplyExact(writtenFrames[0], MdxModelConfig.CHANNELS * (long) Float.BYTES));
                     reference.readFully(referenceBytes, 0, bytes);
@@ -203,14 +302,22 @@ final class BenchmarkAudioPipeline {
                         accompanimentOutput[i] = safeResidualSample(residual, limitedSamples);
                     }
                     long writeStart = System.nanoTime();
-                    vocalsWriter.writeInterleaved(samples, count);
-                    accompanimentWriter.writeInterleaved(accompanimentOutput, count);
+                    async.write(samples, accompanimentOutput, count);
                     writerNanos[0] += System.nanoTime() - writeStart;
                     writtenFrames[0] += count;
-                    if (preview != null) preview.enqueue(samples, count, progress);
+                    if (preview != null) {
+                        // 两路都递进去：由 sink 按宿主当前选中的声部决定外发哪一路。
+                        // 同一时刻只播一种声部，因此不需要同时扛两份 Binder 载荷。
+                        preview.enqueue(samples, count, startFrame, progress, PcmStem.VOCALS);
+                        preview.enqueue(accompanimentOutput, count, startFrame, progress,
+                                PcmStem.ACCOMPANIMENT);
+                    }
                 }, limitedSamples);
         specInBytes.clear();
         specOutBytes.clear();
+        // 首次 graphExecute 要固化到 HTP 后端，往往比稳态推理慢一个量级，
+        // 先把进度推到 22 再说，免得停在加载那一格像死机。
+        progress.onProgress("预热推理引擎（首次执行）", 22);
         long warmupStart = System.nanoTime();
         runtime.infer(specInBytes, specOutBytes);
         metrics.warmupNanos = System.nanoTime() - warmupStart;
@@ -222,6 +329,7 @@ final class BenchmarkAudioPipeline {
             for (long start = 0; start < targetEnd; start += config.STEP) {
                 progress.checkCancelled();
                 int actual = (int) Math.min(config.CHUNK_SIZE, mixtureLength - start);
+                long readStart = System.nanoTime();
                 Arrays.fill(chunkInput, 0f);
                 long audioStart = start - config.TRIM;
                 long firstSource = Math.max(0L, audioStart);
@@ -239,23 +347,41 @@ final class BenchmarkAudioPipeline {
                         chunkInput[(chunkOffset + i) * 2 + 1] = samples.get() * inputScale;
                     }
                 }
+                long stftStart = System.nanoTime();
+                readNanos[0] += stftStart - readStart;
                 dsp.stft(chunkInput, specIn);
                 specInBytes.position(0);
                 specOutBytes.clear();
                 long inferenceStart = System.nanoTime();
+                stftNanos[0] += inferenceStart - stftStart;
                 runtime.infer(specInBytes, specOutBytes);
                 long inferenceElapsed = System.nanoTime() - inferenceStart;
                 metrics.inferenceNanos += inferenceElapsed;
                 metrics.chunkNanos.add(inferenceElapsed);
                 progress.checkCancelled();
                 specOut.position(0);
+                long istftStart = System.nanoTime();
                 dsp.istft(specOut, chunkOutput);
+                long istftEnd = System.nanoTime();
+                istftNanos[0] += istftEnd - istftStart;
                 overlap.add(start, actual, chunkOutput);
+                overlapNanos[0] += System.nanoTime() - istftEnd;
                 chunks++;
                 if (chunks == 1 || chunks % Math.max(1, chunkCount / 20) == 0 || chunks == chunkCount) {
-                    int percent = 12 + (int) Math.min(74, 74.0 * chunks / chunkCount);
+                    int percent = 24 + (int) Math.min(64, 64.0 * chunks / chunkCount);
                     progress.onProgress(profile.displayName + " 实时推理并写入人声与伴奏残差：" + chunks + "/" + chunkCount,
                             percent);
+                }
+                if (chunks == 1 || chunks % Math.max(1, chunkCount / 4) == 0 || chunks == chunkCount) {
+                    double chunkAudioSec = (double) config.STEP / MdxModelConfig.SAMPLE_RATE;
+                    double inferMs = inferenceElapsed / 1_000_000.0;
+                    double avgMs = metrics.inferenceNanos / 1_000_000.0 / chunks;
+                    progress.onDiagnostic(String.format(Locale.ROOT,
+                            "分块 %d/%d：本块 %.1f ms（音频 %.3f s，实时比 %.2fx）；累计均值 %.1f ms/块；"
+                                    + "已编码 %d 帧；反压等待 %d ms",
+                            chunks, chunkCount, inferMs, chunkAudioSec,
+                            inferMs > 0 ? chunkAudioSec * 1000.0 / inferMs : 0.0,
+                            avgMs, async.enqueuedFrames(), async.backpressureMillis()));
                 }
             }
         }
@@ -264,6 +390,11 @@ final class BenchmarkAudioPipeline {
         if (writtenFrames[0] != frames) throw new IOException("伴奏残差输出帧数不完整");
         metrics.chunks = chunks;
         metrics.outputNanos += writerNanos[0];
+        metrics.readNanos = readNanos[0];
+        metrics.stftNanos = stftNanos[0];
+        metrics.istftNanos = istftNanos[0];
+        metrics.overlapNanos = overlapNanos[0];
+        metrics.inferInnerNanos = metrics.inferenceNanos;
         } finally {
             reference.close();
         }
@@ -347,7 +478,8 @@ final class BenchmarkAudioPipeline {
                     flushSamples[offset++] = scaledLeft;
                     flushSamples[offset++] = scaledRight;
                 }
-                sink.write(flushSamples, count);
+                // writeStart 是全局（含 TRIM 头部）帧号；扣掉 TRIM 后就是源曲时间轴上的位置。
+                sink.write(flushSamples, count, writeStart - config.TRIM);
                 lastFlush = writeEnd - config.TRIM;
             } else {
                 lastFlush = Math.max(lastFlush, Math.max(0L, writeEnd - config.TRIM));
@@ -452,13 +584,17 @@ final class BenchmarkAudioPipeline {
                     }
                     return wavBytes;
                 case MP3:
-                    if (mp3BitrateKbps != 128 && mp3BitrateKbps != 192 &&
+                case M4A:
+                case OPUS: {
+                    if (mp3BitrateKbps != 64 && mp3BitrateKbps != 96 &&
+                            mp3BitrateKbps != 128 && mp3BitrateKbps != 192 &&
                             mp3BitrateKbps != 256 && mp3BitrateKbps != 320) {
-                        throw new IOException("不支持的 MP3 码率：" + mp3BitrateKbps + " kbps");
+                        throw new IOException("不支持的编码码率：" + mp3BitrateKbps + " kbps");
                     }
                     long encodedBits = Math.multiplyExact(frames, (long) mp3BitrateKbps * 1000L);
                     long bitsPerSecond = (long) MdxModelConfig.SAMPLE_RATE * 8L;
                     return Math.addExact((encodedBits + bitsPerSecond - 1L) / bitsPerSecond, 7200L);
+                }
                 case FLAC:
                     long pcmBytes = Math.multiplyExact(frames, 6L);
                     long flacFrameOverhead = Math.multiplyExact((frames + 4095L) / 4096L, 64L);

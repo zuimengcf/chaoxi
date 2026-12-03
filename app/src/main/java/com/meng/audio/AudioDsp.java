@@ -10,12 +10,15 @@ final class AudioDsp {
     private final FloatFFT_1D fft;
     private final float[] hann;
     private final float[] inverseDenominator;
+    /** 复用的工作缓冲：每次 FFT 前由调用方 Arrays.fill 清零，杜绝每块新分配。 */
+    private final float[] complex;
 
     AudioDsp(MdxModelConfig config) {
         this.config = config;
         this.fft = new FloatFFT_1D(config.N_FFT);
         this.hann = new float[config.N_FFT];
         this.inverseDenominator = new float[config.CHUNK_SIZE + config.N_FFT];
+        this.complex = new float[2 * config.N_FFT];
         for (int i = 0; i < hann.length; i++) {
             hann[i] = (float) (0.5 - 0.5 * Math.cos(2.0 * Math.PI * i / config.N_FFT));
         }
@@ -34,7 +37,7 @@ final class AudioDsp {
         if (stereo.length < config.CHUNK_SIZE * 2) throw new IllegalArgumentException("Short audio chunk");
         if (output.capacity() < config.TENSOR_FLOATS) throw new IllegalArgumentException("Short spectrum buffer");
         output.clear();
-        float[] complex = new float[2 * config.N_FFT];
+        float[] complex = this.complex;
         for (int channel = 0; channel < 2; channel++) {
             for (int frame = 0; frame < config.DIM_T; frame++) {
                 Arrays.fill(complex, 0f);
@@ -59,7 +62,7 @@ final class AudioDsp {
         if (spectrum.capacity() < config.TENSOR_FLOATS) throw new IllegalArgumentException("Short spectrum buffer");
         if (stereoOutput.length < config.CHUNK_SIZE * 2) throw new IllegalArgumentException("Short output chunk");
         Arrays.fill(stereoOutput, 0, config.CHUNK_SIZE * 2, 0f);
-        float[] complex = new float[2 * config.N_FFT];
+        float[] complex = this.complex;
         int centeredStart = config.TRIM;
         for (int channel = 0; channel < 2; channel++) {
             for (int frame = 0; frame < config.DIM_T; frame++) {

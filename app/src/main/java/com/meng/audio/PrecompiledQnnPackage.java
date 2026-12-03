@@ -56,11 +56,27 @@ final class PrecompiledQnnPackage {
         File directory = modelDirectory(context, profile);
         File binary = new File(directory, profile.contextBinaryFileName());
         if (!binary.isFile()) throw new IllegalStateException("尚未导入 " + profile.displayName + " Context Binary");
-        String binarySha = sha256(binary);
+        // 同一个 context binary 在重复分离时不再重算 SHA-256。
+        // 模型文件几十 MB，每次任务都完整哈希一遍纯属白烧 CPU；
+        // 用「路径 + 大小 + 修改时间」做键，文件一旦变化就自动失效，校验强度不降。
+        String binarySha = cachedSha256(binary);
         if (!profile.contextBinarySha256().equalsIgnoreCase(binarySha)) {
             throw new IllegalStateException(profile.displayName + " Context Binary SHA-256 不匹配");
         }
         return new Imported(null, binary, null, null, binarySha);
+    }
+
+    private static final java.util.Map<String, String> SHA_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** 带缓存的 SHA-256：键包含大小与修改时间，文件被替换后会重新计算。 */
+    private static String cachedSha256(File file) throws Exception {
+        String key = file.getCanonicalPath() + "|" + file.length() + "|" + file.lastModified();
+        String cached = SHA_CACHE.get(key);
+        if (cached != null) return cached;
+        String digest = sha256(file);
+        SHA_CACHE.clear();
+        SHA_CACHE.put(key, digest);
+        return digest;
     }
 
     private static Imported importRawContextBinary(Context context, MdxModelProfile profile, Uri uri) throws Exception {

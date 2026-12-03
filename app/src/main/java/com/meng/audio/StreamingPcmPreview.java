@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Plays finalized vocal chunks while inference continues; queued audio is bounded to limit memory use. */
-final class StreamingPcmPreview {
+final class StreamingPcmPreview implements PcmStreamSink {
     private static final int CHANNELS = 2;
     private static final int QUEUE_CAPACITY = 3;
     private static final int WRITE_BATCH_SAMPLES = 8 * 1024;
@@ -23,6 +23,7 @@ final class StreamingPcmPreview {
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final AtomicLong framesEnqueued = new AtomicLong();
     private final AtomicLong framesWritten = new AtomicLong();
+    private final AtomicLong framesDropped = new AtomicLong();
     private final Runnable onFinished;
     private final Thread playbackThread;
     private volatile String failure = "";
@@ -57,12 +58,29 @@ final class StreamingPcmPreview {
         playbackThread.start();
     }
 
+    @Override
+    public void enqueue(float[] interleavedStereo, int frames, long startFrame,
+                        AudioTaskControl progress, PcmStem stem)
+            throws InterruptedException {
+        // 进程内兜底只放人声：两路都写进同一个 AudioTrack 会叠成双重声音。
+        if (stem != PcmStem.VOCALS) return;
+        enqueue(interleavedStereo, frames, progress);
+    }
+
     void enqueue(float[] interleavedStereo, int frames, AudioTaskControl progress)
             throws InterruptedException {
         if (frames <= 0 || cancelled.get() || !failure.isEmpty()) return;
         int sampleCount = Math.multiplyExact(frames, CHANNELS);
         if (interleavedStereo == null || interleavedStereo.length < sampleCount) {
             throw new IllegalArgumentException("流式试听音频块长度不匹配");
+        }
+        // 试听永远不能让推理等它：队列满就丢这一块。
+        // 播放是按 1 倍速走的，推理比实时快 20 倍以上，想让每块都播出来只能把推理
+        // 压回实时速度——那不是试听该有的代价。丢块会让试听听起来跳跃，但推理速度
+        // 与完整产物不受影响，这才是「试听」的本分。
+        if (queue.size() >= QUEUE_CAPACITY) {
+            framesDropped.addAndGet(frames);
+            return;
         }
         short[] pcm = new short[sampleCount];
         for (int i = 0; i < sampleCount; i++) {
@@ -71,22 +89,21 @@ final class StreamingPcmPreview {
             value = Math.max(-1f, Math.min(1f, value));
             pcm[i] = (short) Math.round(value * 32767f);
         }
-        while (!cancelled.get() && failure.isEmpty() && !finishRequested.get()) {
-            progress.checkCancelled();
-            if (queue.offer(pcm, 120, TimeUnit.MILLISECONDS)) {
-                framesEnqueued.addAndGet(frames);
-                return;
-            }
+        progress.checkCancelled();
+        if (queue.offer(pcm)) {
+            framesEnqueued.addAndGet(frames);
+        } else {
+            framesDropped.addAndGet(frames);
         }
     }
 
-    /** Signals end-of-stream; playback drains the bounded queue and AudioTrack buffer asynchronously. */
-    void finish() {
+    @Override
+    public void finish() {
         finishRequested.set(true);
     }
 
-    /** Stops playback immediately, for user cancellation or Activity teardown. */
-    void cancel() {
+    @Override
+    public void cancel() {
         if (!cancelled.compareAndSet(false, true)) return;
         queue.clear();
         try { track.pause(); } catch (IllegalStateException ignored) { }
@@ -95,9 +112,12 @@ final class StreamingPcmPreview {
         playbackThread.interrupt();
     }
 
-    String summary() {
-        return "流式人声试听：排队 " + seconds(framesEnqueued.get()) + " 秒，已送入 AudioTrack " +
-                seconds(framesWritten.get()) + " 秒，AudioTrack 欠载=" + underruns +
+    @Override
+    public String summary() {
+        long dropped = framesDropped.get();
+        return "流式人声试听：已播 " + seconds(framesWritten.get()) + " 秒，排队 " + seconds(framesEnqueued.get()) +
+                " 秒" + (dropped > 0 ? "，丢弃 " + seconds(dropped) + " 秒（推理快于播放，试听不拖推理）" : "") +
+                "，AudioTrack 欠载=" + underruns +
                 (failure.isEmpty() ? "" : "，播放错误=" + failure);
     }
 

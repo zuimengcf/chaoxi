@@ -20,6 +20,11 @@ final class PublicAudioDownloads {
     private static final String RELATIVE_DIRECTORY =
             Environment.DIRECTORY_DOWNLOADS + "/AudioRuntimeBenchmark/";
 
+    /** 产物在公共 Download 下的子目录名，供清单页复用。 */
+    static String directoryName() {
+        return "AudioRuntimeBenchmark";
+    }
+
     private PublicAudioDownloads() { }
 
     static Uri publish(Context context, File source, String requestedName) throws IOException {

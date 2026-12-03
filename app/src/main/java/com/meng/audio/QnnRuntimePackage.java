@@ -123,7 +123,7 @@ final class QnnRuntimePackage {
         for (String name : profile.runtimeFiles()) {
             File file = new File(directory, name);
             if (!file.isFile() || file.length() == 0) throw new IllegalStateException("缺少外部 Runtime 文件：" + name);
-            String actual = sha256(file);
+            String actual = cachedSha256(file);
             String expected = profile.runtimeSha256(name);
             if (expected == null || !expected.equalsIgnoreCase(actual)) {
                 throw new IllegalStateException(name + " SHA-256 与所选 SoC 的 HTP v" + profile.htpArch() + " Runtime 不匹配");
@@ -156,6 +156,27 @@ final class QnnRuntimePackage {
             raw.getFD().sync();
         }
         return hex(digest.digest());
+    }
+
+    /**
+     * 带缓存的 SHA-256。
+     *
+     * Runtime 是几个几十 MB 的 .so，一次完整哈希要读十几 MB 到上百 MB 磁盘。
+     * validateInstalled 每次任务会被调用两次（就绪探测一次、推理前校验一次），
+     * 等于每分离一首歌就白读几十 MB —— 这就是「框架加载慢」里最不该有的那部分。
+     * 键带路径+大小+修改时间，文件一换就自动失效，校验强度不变。
+     */
+    private static final java.util.Map<String, String> SHA_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String cachedSha256(File file) throws Exception {
+        String key = file.getCanonicalPath() + "|" + file.length() + "|" + file.lastModified();
+        String cached = SHA_CACHE.get(key);
+        if (cached != null) return cached;
+        String digest = sha256(file);
+        SHA_CACHE.clear();
+        SHA_CACHE.put(key, digest);
+        return digest;
     }
 
     private static String sha256(File file) throws Exception {

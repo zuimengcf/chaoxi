@@ -1,5 +1,4 @@
 package com.meng.audio;
-
 /** Public intent contract for invoking Tide from the saltaudio host app. */
 public final class SaltAudioContract {
     public static final String ACTION_SEPARATE = "com.meng.audio.action.SEPARATE";

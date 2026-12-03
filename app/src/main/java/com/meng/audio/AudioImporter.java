@@ -20,6 +20,89 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 
 final class AudioImporter {
+    /** 音频工具用的解码结果：立体声 f32 原始 PCM + 采样率 + 帧数。 */
+    static final class DecodedPcm {
+        final File rawStereoFloat;
+        final int sampleRate;
+        final long frames;
+        DecodedPcm(File rawStereoFloat, int sampleRate, long frames) {
+            this.rawStereoFloat = rawStereoFloat;
+            this.sampleRate = sampleRate;
+            this.frames = frames;
+        }
+    }
+    /**
+     * 把任意可解码音频（FLAC/MP3/WAV/M4A…）解成 stereo float32 原始 PCM。
+     * 供音频工具（格式转换）复用主流程的解码管线。
+     */
+    /** 音频元数据探测结果（只读容器头，不解码）。 */
+    static final class ProbeInfo {
+        final long durationMillis;
+        final int sampleRate;
+        final int channels;
+        final long sourceBytes;
+        ProbeInfo(long durationMillis, int sampleRate, int channels, long sourceBytes) {
+            this.durationMillis = durationMillis;
+            this.sampleRate = sampleRate;
+            this.channels = channels;
+            this.sourceBytes = sourceBytes;
+        }
+    }
+    /**
+     * 快速探测音频时长/采样率（MediaExtractor 只读元数据，不解码）。
+     * 供音频工具在转换前预估输出大小。
+     */
+    static ProbeInfo probeUri(Context context, Uri uri) {
+        long durationUs = -1L;
+        int sampleRate = 0, channels = 0;
+        try {
+            android.media.MediaExtractor extractor = new android.media.MediaExtractor();
+            try {
+                extractor.setDataSource(context, uri, null);
+                for (int i = 0; i < extractor.getTrackCount(); i++) {
+                    MediaFormat format = extractor.getTrackFormat(i);
+                    String mime = format.getString(MediaFormat.KEY_MIME);
+                    if (mime == null || !mime.startsWith("audio/")) continue;
+                    if (format.containsKey(MediaFormat.KEY_DURATION)) durationUs = format.getLong(MediaFormat.KEY_DURATION);
+                    if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    break;
+                }
+            } finally {
+                extractor.release();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        long sourceBytes = 0L;
+        try (android.database.Cursor cursor = context.getContentResolver().query(uri,
+                new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int column = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                if (column >= 0 && !cursor.isNull(column)) sourceBytes = cursor.getLong(column);
+            }
+        } catch (Exception ignored) { }
+        return new ProbeInfo(durationUs / 1000L, sampleRate, channels, sourceBytes);
+    }
+    static DecodedPcm decodeUri(Context context, Uri uri, File workDir, AudioTaskControl control) throws Exception {
+        if (!workDir.exists() && !workDir.mkdirs()) throw new IOException("无法创建工作目录");
+        File inputCopy = new File(workDir, "convert-source.bin");
+        try (InputStream opened = context.getContentResolver().openInputStream(uri);
+             BufferedInputStream in = opened == null ? null : new BufferedInputStream(opened);
+             FileOutputStream out = new FileOutputStream(inputCopy)) {
+            if (in == null) throw new IOException("无法读取所选音频");
+            byte[] buffer = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                control.checkCancelled();
+                out.write(buffer, 0, n);
+            }
+            out.getFD().sync();
+        }
+        File raw = new File(workDir, "convert-decoded.f32");
+        AudioInfo info = isWave(inputCopy) ? decodeWave(inputCopy, raw, control) : decodeMediaCodec(inputCopy, raw, control);
+        return new DecodedPcm(raw, info.sampleRate, info.frames);
+    }
     static final class ImportedAudio {
         final File rawStereoFloat;
         final File sourceCopy;
@@ -135,22 +218,38 @@ final class AudioImporter {
             long requiredSpace = Math.addExact(Math.multiplyExact(frames, 2L * Float.BYTES), 8L * 1024 * 1024);
             if (destination.getUsableSpace() < requiredSpace) throw new IOException("可用存储不足，PCM 解码临时文件预计需要 " + (requiredSpace / (1024 * 1024)) + " MB");
             in.seek(dataOffset);
-            byte[] rawFrame = new byte[blockAlign];
+            int lastPct = -1;
             ByteBuffer floats = ByteBuffer.allocate(8 * 8192).order(ByteOrder.LITTLE_ENDIAN);
+            // 一次读一大块再在内存里逐帧解释。
+            //
+            // 原来是每帧一次 readFully(rawFrame)（8 字节），而 RandomAccessFile
+            // 本身不带缓冲 —— 一首四分钟的歌等于上千万次系统调用，全部时间都花在
+            // 内核态进出上。进度条的表现就是「2%、3% 卡很久」，看起来像卡死，
+            // 其实是在一个字节一个字节地读。改成按 8192 帧整块读，系统调用少四个数量级。
+            int batchFrames = 8192;
+            byte[] rawBlock = new byte[batchFrames * blockAlign];
             for (long start = 0; start < frames; ) {
                 control.checkCancelled();
                 floats.clear();
-                int batch = (int) Math.min(8192, frames - start);
+                int batch = (int) Math.min(batchFrames, frames - start);
+                int blockBytes = batch * blockAlign;
+                if (rawBlock.length < blockBytes) rawBlock = new byte[blockBytes];
+                in.readFully(rawBlock, 0, blockBytes);
+                ByteBuffer block = ByteBuffer.wrap(rawBlock, 0, blockBytes)
+                        .order(ByteOrder.LITTLE_ENDIAN);
                 for (int f = 0; f < batch; f++) {
-                    in.readFully(rawFrame);
-                    ByteBuffer frame = ByteBuffer.wrap(rawFrame).order(ByteOrder.LITTLE_ENDIAN);
-                    float left = readSample(frame, format, bits);
-                    float right = channels == 1 ? left : readSample(frame, format, bits);
+                    float left = readSample(block, format, bits);
+                    float right = channels == 1 ? left : readSample(block, format, bits);
                     floats.putFloat(finite(left)).putFloat(finite(right));
                 }
                 out.write(floats.array(), 0, batch * 8);
                 start += batch;
-                if (frames > 0) control.onProgress("解码 PCM WAV", 2 + (int) (2.0 * start / frames));
+                // 解码单独占 4→12 一段：原来挤在 2→4 里，一首歌几秒内就该走完的
+                // 活却让进度条几十秒不动一格，观感上就是「卡住了」。
+                if (frames > 0) {
+                    int pct = 4 + (int) (8.0 * start / frames);
+                    if (pct != lastPct) { lastPct = pct; control.onProgress("解码 PCM WAV", pct); }
+                }
             }
             return new AudioInfo(sampleRate, frames);
         }
@@ -187,10 +286,18 @@ final class AudioImporter {
             boolean inputEnded = false, outputEnded = false;
             int channels = inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
             int encoding = AudioFormat.ENCODING_PCM_16BIT;
+            int lastPct = -1;
             while (!outputEnded) {
                 control.checkCancelled();
                 if (!inputEnded) {
-                    int inputIndex = codec.dequeueInputBuffer(10_000);
+                    // 取输入缓冲用**非阻塞**（0ms），不要 10ms 超时。
+                    //
+                    // 解码器刚喂满输入队列时，这里必然拿不到缓冲，于是老实等满
+                    // 10ms 才返回；而循环每轮都会走到这一行。一首四分钟的歌要
+                    // 输出两千多个缓冲，等于白等二三十秒——用户看到的就是进度
+                    // 停在 2%、3% 不动，既不报错也没有声音。
+                    // 真正该阻塞等待的是「输出缓冲」，它在下面那行等着。
+                    int inputIndex = codec.dequeueInputBuffer(0);
                     if (inputIndex >= 0) {
                         ByteBuffer input = codec.getInputBuffer(inputIndex);
                         if (input == null) throw new IOException("解码器输入缓冲区不可用");
@@ -220,7 +327,8 @@ final class AudioImporter {
                         frames += writePcm(output.slice().order(ByteOrder.LITTLE_ENDIAN), info.size, channels, encoding, out);
                         if (durationUs > 0 && sampleRate > 0) {
                             long expectedFrames = Math.max(1L, durationUs * sampleRate / 1_000_000L);
-                            control.onProgress("MediaCodec 解码音频", 2 + (int) (2.0 * Math.min(1.0, frames / (double) expectedFrames)));
+                            int pct = 4 + (int) (8.0 * Math.min(1.0, frames / (double) expectedFrames));
+                            if (pct != lastPct) { lastPct = pct; control.onProgress("MediaCodec 解码音频", pct); }
                         }
                     }
                     codec.releaseOutputBuffer(outputIndex, false);
@@ -308,7 +416,7 @@ final class AudioImporter {
         for (byte value : bytes) result.append(String.format(java.util.Locale.ROOT, "%02x", value & 0xff));
         return result.toString();
     }
-    private static String safeBaseName(String name) {
+    static String safeBaseName(String name) {
         if (name == null || name.trim().isEmpty()) return "audio";
         String n = name.replaceAll("[\\\\/:*?\"<>|]", "_");
         int dot = n.lastIndexOf('.');

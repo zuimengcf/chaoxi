@@ -21,7 +21,7 @@ lame_t encoderFrom(jlong handle) {
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_meng_audio_Mp3Writer_nativeCreate(
         JNIEnv* env, jclass, jint sampleRate, jint bitRateKbps) {
-    if (sampleRate <= 0 || bitRateKbps < 128 || bitRateKbps > 320) {
+    if (sampleRate <= 0 || bitRateKbps < 64 || bitRateKbps > 320) {
         throwIllegalState(env, "Invalid MP3 encoder parameters");
         return 0;
     }
